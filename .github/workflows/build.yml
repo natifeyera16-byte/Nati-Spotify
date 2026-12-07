@@ -1,4 +1,4 @@
-name: Build Spotify Clone APK
+name: Build Spotify Premium APK
 
 on:
   push:
@@ -33,10 +33,60 @@ jobs:
           mv lib.bak lib
           mv pubspec.yaml.bak pubspec.yaml
 
-      - name: Add Internet Permission
+      - name: Configure Background Audio & Notification Controls
         run: |
-          grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml || \
-          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+          python3 - << 'EOF'
+          import pathlib
+
+          p = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text()
+
+          if 'xmlns:tools=' not in txt:
+              txt = txt.replace(
+                  'xmlns:android="http://schemas.android.com/apk/res/android"',
+                  'xmlns:android="http://schemas.android.com/apk/res/android"\n    xmlns:tools="http://schemas.android.com/tools"'
+              )
+
+          perms = '''    <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+          '''
+          if 'FOREGROUND_SERVICE_MEDIA_PLAYBACK' not in txt:
+              txt = txt.replace('<application', perms + '    <application', 1)
+
+          txt = txt.replace('android:label="nati_music"', 'android:label="Nati Spotify"')
+          txt = txt.replace(
+              'android:name=".MainActivity"',
+              'android:name="com.ryanheise.audioservice.AudioServiceActivity"'
+          )
+
+          service_xml = '''        <service
+                      android:name="com.ryanheise.audioservice.AudioService"
+                      android:foregroundServiceType="mediaPlayback"
+                      android:exported="true"
+                      tools:ignore="Instantiatable">
+                      <intent-filter>
+                          <action android:name="android.media.browse.MediaBrowserService" />
+                      </intent-filter>
+                  </service>
+                  <receiver
+                      android:name="com.ryanheise.audioservice.MediaButtonReceiver"
+                      android:exported="true"
+                      tools:ignore="Instantiatable">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MEDIA_BUTTON" />
+                      </intent-filter>
+                  </receiver>
+              </application>'''
+
+          if 'com.ryanheise.audioservice.AudioService' not in txt:
+              txt = txt.replace('</application>', service_xml, 1)
+
+          p.write_text(txt)
+          print("AndroidManifest.xml patched successfully!")
+          EOF
 
       - name: Install packages & Build APK
         run: |
@@ -46,5 +96,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: spotify-clone-apk
+          name: nati-spotify-premium-apk
           path: build/app/outputs/flutter-apk/app-release.apk
