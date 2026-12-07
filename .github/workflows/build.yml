@@ -1,0 +1,50 @@
+name: Build Spotify Clone APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Generate Android project files
+        run: |
+          cp pubspec.yaml pubspec.yaml.bak
+          cp -r lib lib.bak
+          flutter create --platforms=android --org com.nati.music --project-name nati_music .
+          rm -rf lib
+          mv lib.bak lib
+          mv pubspec.yaml.bak pubspec.yaml
+
+      - name: Add Internet Permission
+        run: |
+          grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml || \
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+
+      - name: Install packages & Build APK
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotify-clone-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
