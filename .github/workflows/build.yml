@@ -33,7 +33,7 @@ jobs:
           mv lib.bak lib
           mv pubspec.yaml.bak pubspec.yaml
 
-      - name: Configure Background Audio & Notification Controls
+      - name: Configure Background Audio & Graphics Fix
         run: |
           python3 - << 'EOF'
           import pathlib
@@ -62,7 +62,10 @@ jobs:
               'android:name="com.ryanheise.audioservice.AudioServiceActivity"'
           )
 
-          service_xml = '''        <service
+          extra_xml = '''        <meta-data
+                      android:name="io.flutter.embedding.android.EnableImpeller"
+                      android:value="false" />
+                  <service
                       android:name="com.ryanheise.audioservice.AudioService"
                       android:foregroundServiceType="mediaPlayback"
                       android:exported="true"
@@ -81,8 +84,8 @@ jobs:
                   </receiver>
               </application>'''
 
-          if 'com.ryanheise.audioservice.AudioService' not in txt:
-              txt = txt.replace('</application>', service_xml, 1)
+          if 'EnableImpeller' not in txt:
+              txt = txt.replace('</application>', extra_xml, 1)
 
           p.write_text(txt)
           print("AndroidManifest.xml patched successfully!")
