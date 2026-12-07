@@ -13,7 +13,7 @@ const Color kSpotifyGrey = Color(0xFFB3B3B3);
 const Color kSpotifyMiniBg = Color(0xFF2A1E1B);
 const Color kLyricsCardColor = Color(0xFFAF3B2C);
 
-Future<void> main() async {
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await JustAudioBackground.init(
     androidNotificationChannelId: 'com.nati.music.channel.audio',
@@ -21,6 +21,18 @@ Future<void> main() async {
     androidNotificationOngoing: true,
   );
   runApp(const SpotifyPremiumApp());
+}
+
+class PlayerStore extends ChangeNotifier {
+  Track? currentTrack;
+  List likedTracks = [];
+  Map downloadProgress = {};
+  LyricsResult currentLyrics = const LyricsResult();
+  bool loadingLyrics = false;
+  double playbackSpeed = 1.0;
+  int sleepSecondsLeft = 0;
+
+  void notify() => notifyListeners();
 }
 
 class SpotifyPremiumApp extends StatelessWidget {
@@ -55,13 +67,14 @@ class MainShell extends StatefulWidget {
   const MainShell({super.key});
 
   @override
-  State<MainShell> createState() => _MainShellState();
+  State createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> {
+class _MainShellState extends State {
   final MusicService _service = MusicService();
   final AudioPlayer _player = AudioPlayer();
   final TextEditingController _searchController = TextEditingController();
+  final PlayerStore _store = PlayerStore();
 
   int _navIndex = 0;
   String _homeFilter = 'All';
@@ -71,28 +84,17 @@ class _MainShellState extends State<MainShell> {
   bool _searching = false;
   String? _homeError;
 
-  List<Track> _trending = [];
-  List<Track> _searchResults = [];
-  List<Track> _downloads = [];
-  List<Track> _queue = [];
+  List _trending = [];
+  List _searchResults = [];
+  List _downloads = [];
+  List _queue = [];
   ConcatenatingAudioSource? _playlistSource;
 
-  final ValueNotifier<Track?> _currentTrack = ValueNotifier<Track?>(null);
-  final ValueNotifier<List<Track>> _likedTracks =
-      ValueNotifier<List<Track>>([]);
-  final ValueNotifier> _downloadProgress =
-      ValueNotifier>({});
-  final ValueNotifier<LyricsResult> _currentLyrics =
-      ValueNotifier<LyricsResult>(const LyricsResult());
-  final ValueNotifier<bool> _loadingLyrics = ValueNotifier<bool>(false);
-  final ValueNotifier<double> _playbackSpeed = ValueNotifier<double>(1.0);
-  final ValueNotifier<int> _sleepSecondsLeft = ValueNotifier<int>(0);
-
-  StreamSubscription<int?>? _indexSub;
+  StreamSubscription? _indexSub;
   Timer? _sleepTimer;
   String _lastLyricsTrackId = '';
 
-  final List> _browseGenres = const [
+  final List _browseGenres = const [
     {'title': 'Afrobeats', 'color': Color(0xFFE13300)},
     {'title': 'Hip-Hop', 'color': Color(0xFFDC148C)},
     {'title': 'Pop', 'color': Color(0xFF148A08)},
@@ -108,31 +110,32 @@ class _MainShellState extends State<MainShell> {
     super.initState();
     _initApp();
 
-    // Sync track & lyrics automatically when changed via Notification Bar or Bluetooth
     _indexSub = _player.currentIndexStream.listen((idx) {
       if (idx != null && idx >= 0 && idx < _queue.length) {
-        final active = _resolveTrack(_queue[idx]);
-        _currentTrack.value = active;
+        final active = _resolveTrack(_queue[idx] as Track);
+        _store.currentTrack = active;
+        _store.notify();
         _loadLyrics(active);
       }
     });
   }
 
-  Future<void> _initApp() async {
+  Future _initApp() async {
     await _refreshLocalData();
     await _service.initHost();
     await _loadTrending();
   }
 
-  Future<void> _refreshLocalData() async {
+  Future _refreshLocalData() async {
     final savedDownloads = await _service.loadDownloadedTracks();
     final savedLikes = await _service.loadLikedTracks();
     if (!mounted) return;
     setState(() => _downloads = savedDownloads);
-    _likedTracks.value = _mergeDownloadPaths(savedLikes);
+    _store.likedTracks = _mergeDownloadPaths(savedLikes);
+    _store.notify();
   }
 
-  Future<void> _loadTrending() async {
+  Future _loadTrending() async {
     setState(() {
       _loadingHome = true;
       _homeError = null;
@@ -153,22 +156,28 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  List<Track> _mergeDownloadPaths(List<Track> tracks) {
-    final map = {for (final d in _downloads) d.id: d.localPath};
-    return tracks
-        .map((t) => map.containsKey(t.id) ? t.copyWith(localPath: map[t.id]) : t)
-        .toList();
+  List _mergeDownloadPaths(List tracks) {
+    final map = {};
+    for (final item in _downloads) {
+      final d = item as Track;
+      map[d.id] = d.localPath;
+    }
+    return tracks.map((item) {
+      final t = item as Track;
+      return map.containsKey(t.id) ? t.copyWith(localPath: map[t.id]) : t;
+    }).toList();
   }
 
   Track _resolveTrack(Track track) {
-    for (final d in _downloads) {
+    for (final item in _downloads) {
+      final d = item as Track;
       if (d.id == track.id && d.isDownloaded) return d;
     }
     return track;
   }
 
-  AudioSource _buildAudioSource(Track track) {
-    final resolved = _resolveTrack(track);
+  AudioSource _buildAudioSource(dynamic item) {
+    final resolved = _resolveTrack(item as Track);
     final tag = MediaItem(
       id: resolved.id,
       album: resolved.isDownloaded ? 'Offline Downloads' : 'Spotify Premium',
@@ -190,9 +199,10 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  Future<void> _playTrack(Track rawTrack, List<Track> sourceList) async {
+  Future _playTrack(Track rawTrack, List sourceList) async {
     final track = _resolveTrack(rawTrack);
-    final resolvedQueue = sourceList.map(_resolveTrack).toList();
+    final resolvedQueue =
+        sourceList.map((e) => _resolveTrack(e as Track)).toList();
     int startIndex = resolvedQueue.indexWhere((t) => t.id == track.id);
     if (startIndex == -1) {
       resolvedQueue.insert(0, track);
@@ -200,16 +210,16 @@ class _MainShellState extends State<MainShell> {
     }
 
     _queue = resolvedQueue;
-    _currentTrack.value = track;
+    _store.currentTrack = track;
+    _store.notify();
     _loadLyrics(track);
 
     try {
-      final playlist = ConcatenatingAudioSource(
-        children: _queue.map(_buildAudioSource).toList(),
-      );
+      final children = _queue.map(_buildAudioSource).toList();
+      final playlist = ConcatenatingAudioSource(children: children);
       _playlistSource = playlist;
       await _player.setAudioSource(playlist, initialIndex: startIndex);
-      await _player.setSpeed(_playbackSpeed.value);
+      await _player.setSpeed(_store.playbackSpeed);
       await _player.play();
     } catch (_) {
       if (!mounted) return;
@@ -225,7 +235,7 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<void> _addToQueue(Track track) async {
+  Future _addToQueue(Track track) async {
     final resolved = _resolveTrack(track);
     if (_playlistSource == null || _queue.isEmpty) {
       await _playTrack(resolved, [resolved]);
@@ -245,27 +255,32 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  Future<void> _loadLyrics(Track track) async {
+  Future _loadLyrics(Track track) async {
     if (_lastLyricsTrackId == track.id) return;
     _lastLyricsTrackId = track.id;
-    _loadingLyrics.value = true;
-    _currentLyrics.value = const LyricsResult();
+    _store.loadingLyrics = true;
+    _store.currentLyrics = const LyricsResult();
+    _store.notify();
 
     final result = await _service.fetchLyrics(track);
     if (_lastLyricsTrackId == track.id) {
-      _currentLyrics.value = result;
-      _loadingLyrics.value = false;
+      _store.currentLyrics = result;
+      _store.loadingLyrics = false;
+      _store.notify();
     }
   }
 
-  Future<void> _toggleLike(Track track) async {
+  Future _toggleLike(Track track) async {
     final updated = await _service.toggleLikedTrack(_resolveTrack(track));
-    _likedTracks.value = _mergeDownloadPaths(updated);
+    _store.likedTracks = _mergeDownloadPaths(updated);
+    _store.notify();
   }
 
-  bool _isLiked(String trackId) => _likedTracks.value.any((t) => t.id == trackId);
+  bool _isLiked(String trackId) {
+    return _store.likedTracks.any((e) => (e as Track).id == trackId);
+  }
 
-  Future<void> _playNext() async {
+  Future _playNext() async {
     if (_player.hasNext) {
       await _player.seekToNext();
     } else if (_queue.isNotEmpty) {
@@ -273,7 +288,7 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<void> _playPrevious() async {
+  Future _playPrevious() async {
     if (_player.position.inSeconds > 3) {
       await _player.seek(Duration.zero);
     } else if (_player.hasPrevious) {
@@ -281,7 +296,7 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<void> _runSearch(String query) async {
+  Future _runSearch(String query) async {
     if (query.trim().isEmpty) {
       setState(() {
         _searchResults = [];
@@ -310,7 +325,7 @@ class _MainShellState extends State<MainShell> {
     }
   }
 
-  Future<void> _handleDownload(Track track) async {
+  Future _handleDownload(Track track) async {
     final resolved = _resolveTrack(track);
     if (resolved.isDownloaded) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -322,17 +337,19 @@ class _MainShellState extends State<MainShell> {
       );
       return;
     }
-    if (_downloadProgress.value.containsKey(track.id)) return;
+    if (_store.downloadProgress.containsKey(track.id)) return;
 
-    final startMap = Map<String, double>.from(_downloadProgress.value);
+    final startMap = Map.from(_store.downloadProgress);
     startMap[track.id] = 0.02;
-    _downloadProgress.value = startMap;
+    _store.downloadProgress = startMap;
+    _store.notify();
 
     try {
       final saved = await _service.downloadTrack(track, (progress) {
-        final next = Map<String, double>.from(_downloadProgress.value);
+        final next = Map.from(_store.downloadProgress);
         next[track.id] = progress;
-        _downloadProgress.value = next;
+        _store.downloadProgress = next;
+        _store.notify();
       });
       await _refreshLocalData();
       if (!mounted) return;
@@ -340,8 +357,9 @@ class _MainShellState extends State<MainShell> {
         _trending = _mergeDownloadPaths(_trending);
         _searchResults = _mergeDownloadPaths(_searchResults);
       });
-      if (_currentTrack.value?.id == saved.id) {
-        _currentTrack.value = saved;
+      if (_store.currentTrack?.id == saved.id) {
+        _store.currentTrack = saved;
+        _store.notify();
       }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -362,13 +380,14 @@ class _MainShellState extends State<MainShell> {
         ),
       );
     } finally {
-      final done = Map<String, double>.from(_downloadProgress.value);
+      final done = Map.from(_store.downloadProgress);
       done.remove(track.id);
-      _downloadProgress.value = done;
+      _store.downloadProgress = done;
+      _store.notify();
     }
   }
 
-  Future<void> _handleDeleteDownload(Track track) async {
+  Future _handleDeleteDownload(Track track) async {
     await _service.deleteDownload(track);
     await _refreshLocalData();
     if (!mounted) return;
@@ -381,25 +400,30 @@ class _MainShellState extends State<MainShell> {
   void _setSleepTimer(int minutes) {
     _sleepTimer?.cancel();
     if (minutes <= 0) {
-      _sleepSecondsLeft.value = 0;
+      _store.sleepSecondsLeft = 0;
+      _store.notify();
       return;
     }
-    _sleepSecondsLeft.value = minutes * 60;
+    _store.sleepSecondsLeft = minutes * 60;
+    _store.notify();
     _sleepTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (_sleepSecondsLeft.value <= 1) {
+      if (_store.sleepSecondsLeft <= 1) {
         timer.cancel();
-        _sleepSecondsLeft.value = 0;
+        _store.sleepSecondsLeft = 0;
+        _store.notify();
         _player.pause();
       } else {
-        _sleepSecondsLeft.value = _sleepSecondsLeft.value - 1;
+        _store.sleepSecondsLeft = _store.sleepSecondsLeft - 1;
+        _store.notify();
       }
     });
   }
 
-  int _findActiveLyricIndex(List<LyricLine> lines, Duration pos) {
+  int _findActiveLyricIndex(List lines, Duration pos) {
     int idx = -1;
     for (int i = 0; i < lines.length; i++) {
-      if (pos >= lines[i].timestamp) {
+      final line = lines[i] as LyricLine;
+      if (pos >= line.timestamp) {
         idx = i;
       } else {
         break;
@@ -420,13 +444,7 @@ class _MainShellState extends State<MainShell> {
     _indexSub?.cancel();
     _player.dispose();
     _searchController.dispose();
-    _currentTrack.dispose();
-    _likedTracks.dispose();
-    _downloadProgress.dispose();
-    _currentLyrics.dispose();
-    _loadingLyrics.dispose();
-    _playbackSpeed.dispose();
-    _sleepSecondsLeft.dispose();
+    _store.dispose();
     super.dispose();
   }
 
@@ -444,14 +462,14 @@ class _MainShellState extends State<MainShell> {
               _buildLibraryTab(),
             ],
           ),
-          // Floating Spotify Mini-Player
           Positioned(
             left: 8,
             right: 8,
             bottom: 8,
-            child: ValueListenableBuilder<Track?>(
-              valueListenable: _currentTrack,
-              builder: (context, track, _) {
+            child: ListenableBuilder(
+              listenable: _store,
+              builder: (context, _) {
+                final track = _store.currentTrack;
                 if (track == null) return const SizedBox.shrink();
                 return _buildMiniPlayer(track);
               },
@@ -501,10 +519,10 @@ class _MainShellState extends State<MainShell> {
 
   // ==================== HOME TAB ====================
   Widget _buildHomeTab() {
-    final List<Track> activeList = _homeFilter == 'Downloads'
+    final List activeList = _homeFilter == 'Downloads'
         ? _downloads
         : _homeFilter == 'Liked'
-            ? _likedTracks.value
+            ? _store.likedTracks
             : _trending;
     final quickPicks = activeList.take(6).toList();
 
@@ -525,7 +543,6 @@ class _MainShellState extends State<MainShell> {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
             children: [
-              // Top Profile + Spotify Filter Pills + Premium Tag
               SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
                 child: Row(
@@ -576,7 +593,6 @@ class _MainShellState extends State<MainShell> {
                 ),
               ),
               const SizedBox(height: 18),
-
               if (_loadingHome)
                 const Padding(
                   padding: EdgeInsets.only(top: 120),
@@ -609,7 +625,6 @@ class _MainShellState extends State<MainShell> {
                   ),
                 )
               else ...[
-                // 2-Column Spotify Quick Picks Grid
                 if (quickPicks.isNotEmpty) ...[
                   GridView.builder(
                     shrinkWrap: true,
@@ -623,7 +638,7 @@ class _MainShellState extends State<MainShell> {
                       childAspectRatio: 3.1,
                     ),
                     itemBuilder: (context, index) {
-                      final t = quickPicks[index];
+                      final t = quickPicks[index] as Track;
                       return InkWell(
                         onTap: () => _playTrack(t, activeList),
                         borderRadius: BorderRadius.circular(5),
@@ -658,8 +673,6 @@ class _MainShellState extends State<MainShell> {
                   ),
                   const SizedBox(height: 24),
                 ],
-
-                // Made For You Carousel
                 if (activeList.isNotEmpty) ...[
                   const Text(
                     'Made For You',
@@ -677,7 +690,7 @@ class _MainShellState extends State<MainShell> {
                       itemCount: math.min(activeList.length, 10),
                       separatorBuilder: (_, __) => const SizedBox(width: 14),
                       itemBuilder: (context, i) {
-                        final t = activeList[i];
+                        final t = activeList[i] as Track;
                         return GestureDetector(
                           onTap: () => _playTrack(t, activeList),
                           child: SizedBox(
@@ -715,7 +728,6 @@ class _MainShellState extends State<MainShell> {
                   ),
                   const SizedBox(height: 20),
                 ],
-
                 Text(
                   _homeFilter == 'Downloads'
                       ? 'Downloaded Songs'
@@ -740,7 +752,8 @@ class _MainShellState extends State<MainShell> {
                     ),
                   )
                 else
-                  ...activeList.map((t) => _buildTrackRow(t, activeList)),
+                  ...activeList
+                      .map((t) => _buildTrackRow(t as Track, activeList)),
               ],
             ],
           ),
@@ -844,7 +857,8 @@ class _MainShellState extends State<MainShell> {
                 ),
               ],
             ),
-            ..._searchResults.map((t) => _buildTrackRow(t, _searchResults)),
+            ..._searchResults
+                .map((t) => _buildTrackRow(t as Track, _searchResults)),
           ] else ...[
             const Text(
               'Browse all',
@@ -862,11 +876,12 @@ class _MainShellState extends State<MainShell> {
                 childAspectRatio: 1.75,
               ),
               itemBuilder: (context, i) {
-                final genre = _browseGenres[i];
+                final genre = _browseGenres[i] as Map;
+                final title = genre['title'] as String;
                 return InkWell(
                   onTap: () {
-                    _searchController.text = genre['title'];
-                    _runSearch(genre['title']);
+                    _searchController.text = title;
+                    _runSearch(title);
                   },
                   borderRadius: BorderRadius.circular(6),
                   child: Container(
@@ -880,7 +895,7 @@ class _MainShellState extends State<MainShell> {
                         Padding(
                           padding: const EdgeInsets.all(12),
                           child: Text(
-                            genre['title'],
+                            title,
                             style: const TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.bold,
@@ -920,12 +935,13 @@ class _MainShellState extends State<MainShell> {
     );
   }
 
-  // ==================== LIBRARY TAB (OFFLINE & LIKED) ====================
+  // ==================== LIBRARY TAB ====================
   Widget _buildLibraryTab() {
     return SafeArea(
-      child: ValueListenableBuilder<List<Track>>(
-        valueListenable: _likedTracks,
-        builder: (context, likedList, _) {
+      child: ListenableBuilder(
+        listenable: _store,
+        builder: (context, _) {
+          final likedList = _store.likedTracks;
           final isDownloads = _libraryFilter == 'Downloads';
           final shownList = isDownloads ? _downloads : likedList;
 
@@ -970,7 +986,6 @@ class _MainShellState extends State<MainShell> {
                 ],
               ),
               const SizedBox(height: 16),
-              // Iconic Spotify Liked Songs Banner Card
               InkWell(
                 onTap: () => setState(() => _libraryFilter = 'Liked'),
                 borderRadius: BorderRadius.circular(8),
@@ -1029,14 +1044,13 @@ class _MainShellState extends State<MainShell> {
                           icon: const Icon(Icons.play_circle_fill,
                               color: kSpotifyGreen, size: 38),
                           onPressed: () =>
-                              _playTrack(likedList.first, likedList),
+                              _playTrack(likedList.first as Track, likedList),
                         ),
                     ],
                   ),
                 ),
               ),
               const SizedBox(height: 14),
-              // Filter Chips
               Row(
                 children: [
                   _libraryPill('Downloads (${_downloads.length})', 'Downloads'),
@@ -1070,8 +1084,8 @@ class _MainShellState extends State<MainShell> {
                 )
               else
                 ...shownList.map(
-                  (t) =>
-                      _buildTrackRow(t, shownList, allowDelete: isDownloads),
+                  (t) => _buildTrackRow(t as Track, shownList,
+                      allowDelete: isDownloads),
                 ),
             ],
           );
@@ -1103,13 +1117,14 @@ class _MainShellState extends State<MainShell> {
   }
 
   // ==================== SHARED TRACK ROW ====================
-  Widget _buildTrackRow(Track track, List<Track> queue,
-      {bool allowDelete = false}) {
+  Widget _buildTrackRow(Track track, List queue, {bool allowDelete = false}) {
     final resolved = _resolveTrack(track);
-    return ValueListenableBuilder<Track?>(
-      valueListenable: _currentTrack,
-      builder: (context, activeTrack, _) {
-        final isPlayingThis = activeTrack?.id == resolved.id;
+    return ListenableBuilder(
+      listenable: _store,
+      builder: (context, _) {
+        final isPlayingThis = _store.currentTrack?.id == resolved.id;
+        final prog = _store.downloadProgress[resolved.id] as double?;
+
         return InkWell(
           onTap: () => _playTrack(resolved, queue),
           borderRadius: BorderRadius.circular(6),
@@ -1157,53 +1172,43 @@ class _MainShellState extends State<MainShell> {
                     ],
                   ),
                 ),
-                // Download Progress / Button
-                ValueListenableBuilder>(
-                  valueListenable: _downloadProgress,
-                  builder: (context, progressMap, _) {
-                    final prog = progressMap[resolved.id];
-                    if (prog != null) {
-                      return SizedBox(
-                        width: 34,
-                        height: 34,
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            CircularProgressIndicator(
-                              value: prog,
-                              strokeWidth: 2.5,
-                              color: kSpotifyGreen,
-                            ),
-                            Text(
-                              '${(prog * 100).toInt()}%',
-                              style: const TextStyle(fontSize: 9),
-                            ),
-                          ],
+                if (prog != null)
+                  SizedBox(
+                    width: 34,
+                    height: 34,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        CircularProgressIndicator(
+                          value: prog,
+                          strokeWidth: 2.5,
+                          color: kSpotifyGreen,
                         ),
-                      );
-                    }
-                    if (allowDelete && resolved.isDownloaded) {
-                      return IconButton(
-                        icon: const Icon(Icons.delete_outline,
-                            color: kSpotifyGrey),
-                        onPressed: () => _handleDeleteDownload(resolved),
-                      );
-                    }
-                    return IconButton(
-                      icon: Icon(
-                        resolved.isDownloaded
-                            ? Icons.check_circle
-                            : Icons.arrow_circle_down_outlined,
-                        color: resolved.isDownloaded
-                            ? kSpotifyGreen
-                            : kSpotifyGrey,
-                      ),
-                      onPressed: () => _handleDownload(resolved),
-                    );
-                  },
-                ),
-                // More menu (Add to Queue / Like)
-                PopupMenuButton<String>(
+                        Text(
+                          '${(prog * 100).toInt()}%',
+                          style: const TextStyle(fontSize: 9),
+                        ),
+                      ],
+                    ),
+                  )
+                else if (allowDelete && resolved.isDownloaded)
+                  IconButton(
+                    icon:
+                        const Icon(Icons.delete_outline, color: kSpotifyGrey),
+                    onPressed: () => _handleDeleteDownload(resolved),
+                  )
+                else
+                  IconButton(
+                    icon: Icon(
+                      resolved.isDownloaded
+                          ? Icons.check_circle
+                          : Icons.arrow_circle_down_outlined,
+                      color:
+                          resolved.isDownloaded ? kSpotifyGreen : kSpotifyGrey,
+                    ),
+                    onPressed: () => _handleDownload(resolved),
+                  ),
+                PopupMenuButton(
                   icon: const Icon(Icons.more_vert,
                       color: kSpotifyGrey, size: 20),
                   color: kSpotifyCard,
@@ -1266,6 +1271,7 @@ class _MainShellState extends State<MainShell> {
 
   // ==================== FLOATING MINI-PLAYER ====================
   Widget _buildMiniPlayer(Track track) {
+    final liked = _isLiked(track.id);
     return GestureDetector(
       onTap: _openFullPlayer,
       child: Container(
@@ -1316,28 +1322,23 @@ class _MainShellState extends State<MainShell> {
                       ],
                     ),
                   ),
-                  ValueListenableBuilder<List<Track>>(
-                    valueListenable: _likedTracks,
-                    builder: (context, _, __) {
-                      final liked = _isLiked(track.id);
-                      return IconButton(
-                        icon: Icon(
-                          liked ? Icons.favorite : Icons.favorite_border,
-                          color: liked ? kSpotifyGreen : Colors.white,
-                          size: 22,
-                        ),
-                        onPressed: () => _toggleLike(track),
-                      );
-                    },
+                  IconButton(
+                    icon: Icon(
+                      liked ? Icons.favorite : Icons.favorite_border,
+                      color: liked ? kSpotifyGreen : Colors.white,
+                      size: 22,
+                    ),
+                    onPressed: () => _toggleLike(track),
                   ),
-                  StreamBuilder<PlayerState>(
+                  StreamBuilder(
                     stream: _player.playerStateStream,
                     builder: (context, snap) {
-                      final playing = snap.data?.playing ?? false;
-                      final loading = snap.data?.processingState ==
-                              ProcessingState.loading ||
-                          snap.data?.processingState ==
-                              ProcessingState.buffering;
+                      final state = snap.data as PlayerState?;
+                      final playing = state?.playing ?? false;
+                      final loading =
+                          state?.processingState == ProcessingState.loading ||
+                              state?.processingState ==
+                                  ProcessingState.buffering;
                       if (loading) {
                         return const Padding(
                           padding: EdgeInsets.all(10),
@@ -1365,10 +1366,10 @@ class _MainShellState extends State<MainShell> {
                 ],
               ),
             ),
-            StreamBuilder<Duration>(
+            StreamBuilder(
               stream: _player.positionStream,
               builder: (context, posSnap) {
-                final pos = posSnap.data ?? Duration.zero;
+                final pos = (posSnap.data as Duration?) ?? Duration.zero;
                 final total = _player.duration ?? const Duration(seconds: 1);
                 final ratio = total.inMilliseconds > 0
                     ? (pos.inMilliseconds / total.inMilliseconds)
@@ -1378,7 +1379,7 @@ class _MainShellState extends State<MainShell> {
                   value: ratio,
                   minHeight: 2.2,
                   backgroundColor: const Color(0x33FFFFFF),
-                  valueColor: const AlwaysStoppedAnimation<Color>(Colors.white),
+                  valueColor: const AlwaysStoppedAnimation(Colors.white),
                 );
               },
             ),
@@ -1395,13 +1396,17 @@ class _MainShellState extends State<MainShell> {
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (context) {
-        return ValueListenableBuilder<Track?>(
-          valueListenable: _currentTrack,
-          builder: (context, track, _) {
+        return ListenableBuilder(
+          listenable: _store,
+          builder: (context, _) {
+            final track = _store.currentTrack;
             if (track == null) return const SizedBox.shrink();
             final resolved = _resolveTrack(track);
             final size = MediaQuery.of(context).size;
             final artSize = math.min(size.width * 0.82, size.height * 0.40);
+            final liked = _isLiked(resolved.id);
+            final speed = _store.playbackSpeed;
+            final sleepSecs = _store.sleepSecondsLeft;
 
             return Container(
               height: size.height,
@@ -1418,7 +1423,6 @@ class _MainShellState extends State<MainShell> {
                   child: Column(
                     children: [
                       const SizedBox(height: 8),
-                      // Top Header
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
@@ -1467,7 +1471,6 @@ class _MainShellState extends State<MainShell> {
                         ],
                       ),
                       const SizedBox(height: 22),
-                      // Album Art
                       Container(
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(10),
@@ -1486,7 +1489,6 @@ class _MainShellState extends State<MainShell> {
                         ),
                       ),
                       const SizedBox(height: 28),
-                      // Title + Artist + Persistent Like
                       Row(
                         children: [
                           Expanded(
@@ -1515,30 +1517,22 @@ class _MainShellState extends State<MainShell> {
                               ],
                             ),
                           ),
-                          ValueListenableBuilder<List<Track>>(
-                            valueListenable: _likedTracks,
-                            builder: (context, _, __) {
-                              final liked = _isLiked(resolved.id);
-                              return IconButton(
-                                icon: Icon(
-                                  liked
-                                      ? Icons.favorite
-                                      : Icons.favorite_border,
-                                  color: liked ? kSpotifyGreen : Colors.white,
-                                  size: 28,
-                                ),
-                                onPressed: () => _toggleLike(resolved),
-                              );
-                            },
+                          IconButton(
+                            icon: Icon(
+                              liked ? Icons.favorite : Icons.favorite_border,
+                              color: liked ? kSpotifyGreen : Colors.white,
+                              size: 28,
+                            ),
+                            onPressed: () => _toggleLike(resolved),
                           ),
                         ],
                       ),
                       const SizedBox(height: 14),
-                      // Seek Bar
-                      StreamBuilder<Duration>(
+                      StreamBuilder(
                         stream: _player.positionStream,
                         builder: (context, posSnap) {
-                          final pos = posSnap.data ?? Duration.zero;
+                          final pos =
+                              (posSnap.data as Duration?) ?? Duration.zero;
                           final total = _player.duration ?? Duration.zero;
                           final maxMs = total.inMilliseconds > 0
                               ? total.inMilliseconds.toDouble()
@@ -1574,14 +1568,13 @@ class _MainShellState extends State<MainShell> {
                         },
                       ),
                       const SizedBox(height: 10),
-                      // Playback Controls (Shuffle, Prev, Play, Next, Repeat)
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          StreamBuilder<bool>(
+                          StreamBuilder(
                             stream: _player.shuffleModeEnabledStream,
                             builder: (context, snap) {
-                              final enabled = snap.data ?? false;
+                              final enabled = (snap.data as bool?) ?? false;
                               return IconButton(
                                 icon: Icon(
                                   Icons.shuffle,
@@ -1604,10 +1597,11 @@ class _MainShellState extends State<MainShell> {
                                 color: Colors.white, size: 38),
                             onPressed: _playPrevious,
                           ),
-                          StreamBuilder<PlayerState>(
+                          StreamBuilder(
                             stream: _player.playerStateStream,
                             builder: (context, snap) {
-                              final playing = snap.data?.playing ?? false;
+                              final state = snap.data as PlayerState?;
+                              final playing = state?.playing ?? false;
                               return GestureDetector(
                                 onTap: () =>
                                     playing ? _player.pause() : _player.play(),
@@ -1632,10 +1626,11 @@ class _MainShellState extends State<MainShell> {
                                 color: Colors.white, size: 38),
                             onPressed: _playNext,
                           ),
-                          StreamBuilder<LoopMode>(
+                          StreamBuilder(
                             stream: _player.loopModeStream,
                             builder: (context, snap) {
-                              final mode = snap.data ?? LoopMode.off;
+                              final mode =
+                                  (snap.data as LoopMode?) ?? LoopMode.off;
                               return IconButton(
                                 icon: Icon(
                                   mode == LoopMode.one
@@ -1660,59 +1655,49 @@ class _MainShellState extends State<MainShell> {
                         ],
                       ),
                       const SizedBox(height: 14),
-                      // Premium Extra Controls Row (Speed, Sleep Timer, Queue)
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          ValueListenableBuilder<double>(
-                            valueListenable: _playbackSpeed,
-                            builder: (context, speed, _) {
-                              return TextButton.icon(
-                                onPressed: () async {
-                                  const speeds = [0.75, 1.0, 1.25, 1.5];
-                                  final nextIdx =
-                                      (speeds.indexOf(speed) + 1) %
-                                          speeds.length;
-                                  final nextSpeed = speeds[nextIdx];
-                                  _playbackSpeed.value = nextSpeed;
-                                  await _player.setSpeed(nextSpeed);
-                                },
-                                icon: const Icon(Icons.speed,
-                                    size: 18, color: kSpotifyGrey),
-                                label: Text(
-                                  '${speed}x',
-                                  style: TextStyle(
-                                    color: speed == 1.0
-                                        ? kSpotifyGrey
-                                        : kSpotifyGreen,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              );
+                          TextButton.icon(
+                            onPressed: () async {
+                              const speeds = [0.75, 1.0, 1.25, 1.5];
+                              final nextIdx =
+                                  (speeds.indexOf(speed) + 1) % speeds.length;
+                              final nextSpeed = speeds[nextIdx];
+                              _store.playbackSpeed = nextSpeed;
+                              _store.notify();
+                              await _player.setSpeed(nextSpeed);
                             },
+                            icon: const Icon(Icons.speed,
+                                size: 18, color: kSpotifyGrey),
+                            label: Text(
+                              '${speed}x',
+                              style: TextStyle(
+                                color: speed == 1.0
+                                    ? kSpotifyGrey
+                                    : kSpotifyGreen,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
                           ),
-                          ValueListenableBuilder<int>(
-                            valueListenable: _sleepSecondsLeft,
-                            builder: (context, secs, _) {
-                              final active = secs > 0;
-                              final mins = (secs / 60).ceil();
-                              return TextButton.icon(
-                                onPressed: _openSleepTimerSheet,
-                                icon: Icon(
-                                  Icons.bedtime_outlined,
-                                  size: 18,
-                                  color:
-                                      active ? kSpotifyGreen : kSpotifyGrey,
-                                ),
-                                label: Text(
-                                  active ? '${mins}m' : 'Timer',
-                                  style: TextStyle(
-                                    color:
-                                        active ? kSpotifyGreen : kSpotifyGrey,
-                                  ),
-                                ),
-                              );
-                            },
+                          TextButton.icon(
+                            onPressed: _openSleepTimerSheet,
+                            icon: Icon(
+                              Icons.bedtime_outlined,
+                              size: 18,
+                              color:
+                                  sleepSecs > 0 ? kSpotifyGreen : kSpotifyGrey,
+                            ),
+                            label: Text(
+                              sleepSecs > 0
+                                  ? '${(sleepSecs / 60).ceil()}m'
+                                  : 'Timer',
+                              style: TextStyle(
+                                color: sleepSecs > 0
+                                    ? kSpotifyGreen
+                                    : kSpotifyGrey,
+                              ),
+                            ),
                           ),
                           IconButton(
                             icon: const Icon(Icons.queue_music,
@@ -1722,7 +1707,6 @@ class _MainShellState extends State<MainShell> {
                         ],
                       ),
                       const SizedBox(height: 18),
-                      // ==================== SPOTIFY LYRICS CARD ====================
                       _buildLyricsCard(resolved),
                       const SizedBox(height: 36),
                     ],
@@ -1737,6 +1721,9 @@ class _MainShellState extends State<MainShell> {
   }
 
   Widget _buildLyricsCard(Track track) {
+    final loading = _store.loadingLyrics;
+    final lyrics = _store.currentLyrics;
+
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(18),
@@ -1786,107 +1773,87 @@ class _MainShellState extends State<MainShell> {
             ],
           ),
           const SizedBox(height: 14),
-          ValueListenableBuilder<bool>(
-            valueListenable: _loadingLyrics,
-            builder: (context, loading, _) {
-              if (loading) {
-                return const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 28),
-                  child: Center(
-                    child: CircularProgressIndicator(color: Colors.white),
-                  ),
-                );
-              }
-              return ValueListenableBuilder<LyricsResult>(
-                valueListenable: _currentLyrics,
-                builder: (context, lyrics, _) {
-                  if (lyrics.isEmpty) {
-                    return const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        'ለዚህ ሙዚቃ የተመዘገበ ግጥም (Lyrics) አልተገኘም።',
-                        style: TextStyle(
-                          color: Color(0xCCFFFFFF),
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
+          if (loading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 28),
+              child: Center(
+                child: CircularProgressIndicator(color: Colors.white),
+              ),
+            )
+          else if (lyrics.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Text(
+                'ለዚህ ሙዚቃ የተመዘገበ ግጥም (Lyrics) አልተገኘም።',
+                style: TextStyle(
+                  color: Color(0xCCFFFFFF),
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            )
+          else if (lyrics.hasSynced)
+            StreamBuilder(
+              stream: _player.positionStream,
+              builder: (context, posSnap) {
+                final pos = (posSnap.data as Duration?) ?? Duration.zero;
+                final activeIdx = _findActiveLyricIndex(lyrics.synced, pos);
+                final start = math.max(0, activeIdx - 1);
+                final end = math.min(lyrics.synced.length, start + 6);
+                final preview = lyrics.synced.sublist(start, end);
+
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: List.generate(preview.length, (i) {
+                    final realIdx = start + i;
+                    final line = preview[i];
+                    final isCurrent = realIdx == activeIdx;
+                    final isPast = realIdx < activeIdx;
+                    return GestureDetector(
+                      onTap: () => _player.seek(line.timestamp),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 5),
+                        child: Text(
+                          line.text,
+                          style: TextStyle(
+                            fontSize: isCurrent ? 21 : 18,
+                            fontWeight: FontWeight.bold,
+                            height: 1.3,
+                            color: isCurrent
+                                ? Colors.white
+                                : isPast
+                                    ? const Color(0xAAFFFFFF)
+                                    : const Color(0x80000000),
+                          ),
                         ),
                       ),
                     );
-                  }
-
-                  if (lyrics.hasSynced) {
-                    return StreamBuilder<Duration>(
-                      stream: _player.positionStream,
-                      builder: (context, posSnap) {
-                        final pos = posSnap.data ?? Duration.zero;
-                        final activeIdx =
-                            _findActiveLyricIndex(lyrics.synced, pos);
-                        final start = math.max(0, activeIdx - 1);
-                        final end =
-                            math.min(lyrics.synced.length, start + 6);
-                        final preview = lyrics.synced.sublist(start, end);
-
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: List.generate(preview.length, (i) {
-                            final realIdx = start + i;
-                            final line = preview[i];
-                            final isCurrent = realIdx == activeIdx;
-                            final isPast = realIdx < activeIdx;
-                            return GestureDetector(
-                              onTap: () => _player.seek(line.timestamp),
-                              child: Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 5),
-                                child: Text(
-                                  line.text,
-                                  style: TextStyle(
-                                    fontSize: isCurrent ? 21 : 18,
-                                    fontWeight: FontWeight.bold,
-                                    height: 1.3,
-                                    color: isCurrent
-                                        ? Colors.white
-                                        : isPast
-                                            ? const Color(0xAAFFFFFF)
-                                            : const Color(0x80000000),
-                                  ),
-                                ),
-                              ),
-                            );
-                          }),
-                        );
-                      },
-                    );
-                  }
-
-                  // Plain Lyrics Preview
-                  final plainLines = lyrics.plain
-                      .split('\n')
-                      .where((l) => l.trim().isNotEmpty)
-                      .take(6)
-                      .toList();
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: plainLines
-                        .map(
-                          (l) => Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            child: Text(
-                              l,
-                              style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
-                        )
-                        .toList(),
-                  );
-                },
-              );
-            },
-          ),
+                  }),
+                );
+              },
+            )
+          else
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: lyrics.plain
+                  .split('\n')
+                  .where((l) => l.trim().isNotEmpty)
+                  .take(6)
+                  .map(
+                    (l) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Text(
+                        l,
+                        style: const TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
         ],
       ),
     );
@@ -1944,9 +1911,10 @@ class _MainShellState extends State<MainShell> {
                   ),
                 ),
                 Expanded(
-                  child: ValueListenableBuilder<LyricsResult>(
-                    valueListenable: _currentLyrics,
-                    builder: (context, lyrics, _) {
+                  child: ListenableBuilder(
+                    listenable: _store,
+                    builder: (context, _) {
+                      final lyrics = _store.currentLyrics;
                       if (lyrics.isEmpty) {
                         return const Center(
                           child: Text(
@@ -1956,14 +1924,16 @@ class _MainShellState extends State<MainShell> {
                         );
                       }
                       if (lyrics.hasSynced) {
-                        return StreamBuilder<Duration>(
+                        return StreamBuilder(
                           stream: _player.positionStream,
                           builder: (context, posSnap) {
-                            final pos = posSnap.data ?? Duration.zero;
+                            final pos =
+                                (posSnap.data as Duration?) ?? Duration.zero;
                             final activeIdx =
                                 _findActiveLyricIndex(lyrics.synced, pos);
                             return ListView.builder(
-                              padding: const EdgeInsets.fromLTRB(24, 16, 24, 40),
+                              padding:
+                                  const EdgeInsets.fromLTRB(24, 16, 24, 40),
                               itemCount: lyrics.synced.length,
                               itemBuilder: (context, i) {
                                 final line = lyrics.synced[i];
@@ -2040,7 +2010,7 @@ class _MainShellState extends State<MainShell> {
                 child: ListView.builder(
                   itemCount: _queue.length,
                   itemBuilder: (context, i) {
-                    final t = _queue[i];
+                    final t = _queue[i] as Track;
                     final isCurrent = _player.currentIndex == i;
                     return ListTile(
                       leading: _artworkBox(t.artworkUrl, size: 46, radius: 4),
