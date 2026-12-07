@@ -15,11 +15,13 @@ const Color kLyricsCardColor = Color(0xFFAF3B2C);
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await JustAudioBackground.init(
-    androidNotificationChannelId: 'com.nati.music.channel.audio',
-    androidNotificationChannelName: 'Nati Spotify Playback',
-    androidNotificationOngoing: true,
-  );
+  try {
+    await JustAudioBackground.init(
+      androidNotificationChannelId: 'com.nati.music.channel.audio',
+      androidNotificationChannelName: 'Nati Spotify Playback',
+      androidNotificationOngoing: true,
+    ).timeout(const Duration(seconds: 3));
+  } catch (_) {}
   runApp(const SpotifyPremiumApp());
 }
 
