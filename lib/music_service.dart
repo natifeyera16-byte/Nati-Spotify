@@ -49,7 +49,8 @@ class Track {
       artist: (json['user']?['name'] ?? json['artist'] ?? 'Unknown Artist')
           .toString(),
       artworkUrl: image,
-      duration: (json['duration'] is num) ? (json['duration'] as num).toInt() : 0,
+      duration:
+          (json['duration'] is num) ? (json['duration'] as num).toInt() : 0,
       localPath: json['localPath']?.toString(),
     );
   }
@@ -64,9 +65,27 @@ class Track {
       };
 }
 
+class LyricLine {
+  final Duration timestamp;
+  final String text;
+
+  const LyricLine({required this.timestamp, required this.text});
+}
+
+class LyricsResult {
+  final List<LyricLine> synced;
+  final String plain;
+
+  const LyricsResult({this.synced = const [], this.plain = ''});
+
+  bool get isEmpty => synced.isEmpty && plain.trim().isEmpty;
+  bool get hasSynced => synced.isNotEmpty;
+}
+
 class MusicService {
-  static const String _appName = 'NatiMusicPlayer';
-  static const String _storageKey = 'downloaded_tracks_v1';
+  static const String _appName = 'NatiSpotifyPremium';
+  static const String _downloadsKey = 'downloaded_tracks_v1';
+  static const String _likedKey = 'liked_tracks_v1';
   String _host = 'https://discoveryprovider.audius.co';
   final Dio _dio = Dio();
 
@@ -110,22 +129,104 @@ class MusicService {
     return '$_host/v1/tracks/$trackId/stream?app_name=$_appName';
   }
 
+  // ==================== SYNCED LYRICS (LRCLIB API) ====================
+  Future<LyricsResult> fetchLyrics(Track track) async {
+    final cleanTitle = track.title
+        .replaceAll(RegExp(r'[\(\[].*?[\)\]]'), '')
+        .replaceAll(RegExp(r'feat\.?.*|ft\.?.*', caseSensitive: false), '')
+        .trim();
+
+    final queries = [
+      '$cleanTitle ${track.artist}'.trim(),
+      cleanTitle,
+    ];
+
+    for (final q in queries) {
+      if (q.isEmpty) continue;
+      try {
+        final uri = Uri.parse(
+          'https://lrclib.net/api/search?q=${Uri.encodeComponent(q)}',
+        );
+        final res = await http.get(uri, headers: {
+          'User-Agent': 'NatiSpotifyApp/2.0',
+        }).timeout(const Duration(seconds: 8));
+
+        if (res.statusCode == 200) {
+          final List items = jsonDecode(res.body);
+          if (items.isEmpty) continue;
+
+          Map<String, dynamic>? bestSynced;
+          Map<String, dynamic>? bestPlain;
+
+          for (final raw in items) {
+            final item = Map<String, dynamic>.from(raw);
+            final synced = (item['syncedLyrics'] ?? '').toString().trim();
+            final plain = (item['plainLyrics'] ?? '').toString().trim();
+            if (synced.isNotEmpty && bestSynced == null) {
+              bestSynced = item;
+              break;
+            }
+            if (plain.isNotEmpty && bestPlain == null) {
+              bestPlain = item;
+            }
+          }
+
+          final chosen = bestSynced ?? bestPlain;
+          if (chosen != null) {
+            final syncedStr = (chosen['syncedLyrics'] ?? '').toString();
+            final plainStr = (chosen['plainLyrics'] ?? '').toString();
+            final parsed = _parseLrc(syncedStr);
+            return LyricsResult(synced: parsed, plain: plainStr);
+          }
+        }
+      } catch (_) {}
+    }
+    return const LyricsResult();
+  }
+
+  List<LyricLine> _parseLrc(String lrc) {
+    if (lrc.trim().isEmpty) return [];
+    final regex = RegExp(r'\[(\d+):(\d+)(?:\.(\d+))?\](.*)');
+    final List<LyricLine> lines = [];
+
+    for (final rawLine in lrc.split('\n')) {
+      final match = regex.firstMatch(rawLine.trim());
+      if (match != null) {
+        final min = int.tryParse(match.group(1) ?? '0') ?? 0;
+        final sec = int.tryParse(match.group(2) ?? '0') ?? 0;
+        final fracStr = match.group(3) ?? '0';
+        int ms = int.tryParse(fracStr) ?? 0;
+        if (fracStr.length == 2) ms *= 10;
+        if (fracStr.length == 1) ms *= 100;
+        final text = (match.group(4) ?? '').trim();
+        if (text.isNotEmpty) {
+          lines.add(LyricLine(
+            timestamp: Duration(minutes: min, seconds: sec, milliseconds: ms),
+            text: text,
+          ));
+        }
+      }
+    }
+    lines.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    return lines;
+  }
+
+  // ==================== OFFLINE DOWNLOADS ====================
   Future<List<Track>> loadDownloadedTracks() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_storageKey);
+    final raw = prefs.getString(_downloadsKey);
     if (raw == null || raw.isEmpty) return [];
     final List decoded = jsonDecode(raw);
-    final tracks = decoded
+    return decoded
         .map((e) => Track.fromJson(Map<String, dynamic>.from(e)))
         .where((t) => t.isDownloaded)
         .toList();
-    return tracks;
   }
 
   Future<void> _saveDownloadedTracks(List<Track> tracks) async {
     final prefs = await SharedPreferences.getInstance();
     final encoded = jsonEncode(tracks.map((e) => e.toJson()).toList());
-    await prefs.setString(_storageKey, encoded);
+    await prefs.setString(_downloadsKey, encoded);
   }
 
   Future<Track> downloadTrack(
@@ -164,5 +265,32 @@ class MusicService {
     final existing = await loadDownloadedTracks();
     existing.removeWhere((t) => t.id == track.id);
     await _saveDownloadedTracks(existing);
+  }
+
+  // ==================== LIKED SONGS (PERSISTENT) ====================
+  Future<List<Track>> loadLikedTracks() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_likedKey);
+    if (raw == null || raw.isEmpty) return [];
+    final List decoded = jsonDecode(raw);
+    return decoded
+        .map((e) => Track.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
+  }
+
+  Future<List<Track>> toggleLikedTrack(Track track) async {
+    final existing = await loadLikedTracks();
+    final exists = existing.any((t) => t.id == track.id);
+    if (exists) {
+      existing.removeWhere((t) => t.id == track.id);
+    } else {
+      existing.insert(0, track);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _likedKey,
+      jsonEncode(existing.map((e) => e.toJson()).toList()),
+    );
+    return existing;
   }
 }
