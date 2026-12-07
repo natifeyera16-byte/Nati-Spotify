@@ -1,7 +1,7 @@
 name: nati_music
-description: Spotify-style music streaming, synced lyrics, and offline download app.
+description: Spotify Premium-style music app with offline downloads, notification controls, and synced lyrics.
 publish_to: 'none'
-version: 1.1.0+2
+version: 2.0.0+2
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
